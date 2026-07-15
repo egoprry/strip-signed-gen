@@ -1,0 +1,313 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Image metadata stripper</title>
+<style>
+  :root {
+    --bg: #ffffff;
+    --surface-1: #f5f5f4;
+    --text-primary: #1a1a1a;
+    --text-secondary: #57534e;
+    --text-muted: #a8a29e;
+    --text-danger: #b91c1c;
+    --border: #e7e5e4;
+    --border-strong: #d6d3d1;
+    --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #1c1917;
+      --surface-1: #292524;
+      --text-primary: #f5f5f4;
+      --text-secondary: #a8a29e;
+      --text-muted: #78716c;
+      --text-danger: #f87171;
+      --border: #44403c;
+      --border-strong: #57534e;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    background: var(--bg);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    max-width: 680px;
+    margin: 2.5rem auto;
+    padding: 0 1.25rem;
+    line-height: 1.5;
+  }
+  h1 { font-size: 20px; font-weight: 600; margin: 0 0 .25rem; }
+  p.lede { color: var(--text-secondary); font-size: 14px; margin: 0 0 1.75rem; }
+  #drop {
+    border: 1px dashed var(--border-strong);
+    border-radius: 12px;
+    padding: 2rem 1.25rem;
+    text-align: center;
+    cursor: pointer;
+  }
+  #drop.hover { background: var(--surface-1); }
+  #drop p { margin: .5rem 0 0; font-size: 14px; color: var(--text-secondary); }
+  #drop p.hint { font-size: 12px; color: var(--text-muted); margin-top: .25rem; }
+  button {
+    font-family: inherit;
+    font-size: 14px;
+    padding: 8px 14px;
+    border-radius: 8px;
+    border: 1px solid var(--border-strong);
+    background: transparent;
+    color: var(--text-primary);
+    cursor: pointer;
+  }
+  button:hover { background: var(--surface-1); }
+  button:disabled { opacity: .4; cursor: default; }
+  #report { display: none; margin-top: 1.75rem; }
+  .row {
+    display: flex; align-items: center; gap: 10px;
+    padding: 8px 0; border-bottom: 1px solid var(--border);
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
+  .dot.safe { background: var(--text-muted); }
+  .dot.flagged { background: var(--text-danger); }
+  .row .label { font-family: var(--font-mono); font-size: 13px; }
+  .row .desc { font-size: 12px; }
+  .row .size { font-size: 12px; color: var(--text-muted); white-space: nowrap; margin-left: auto; }
+</style>
+</head>
+<body>
+
+<h1>Image metadata stripper</h1>
+<p class="lede">Inspect a PNG or JPEG for C2PA / EXIF / provenance metadata and download a copy with it removed. Runs entirely in your browser — nothing is uploaded.</p>
+
+<div id="drop">
+  <p>Drop a PNG or JPEG here, or click to choose a file</p>
+  <p class="hint">Processed locally. No upload, no server.</p>
+  <p>for demonstration only</p>
+  <input type="file" id="file-input" accept="image/png,image/jpeg" style="display:none;" />
+</div>
+
+<div id="report"></div>
+
+<script>
+const drop = document.getElementById('drop');
+const input = document.getElementById('file-input');
+const report = document.getElementById('report');
+
+drop.addEventListener('click', () => input.click());
+drop.addEventListener('dragover', e => { e.preventDefault(); drop.classList.add('hover'); });
+drop.addEventListener('dragleave', () => drop.classList.remove('hover'));
+drop.addEventListener('drop', e => {
+  e.preventDefault();
+  drop.classList.remove('hover');
+  if (e.dataTransfer.files[0]) handleFile(e.dataTransfer.files[0]);
+});
+input.addEventListener('change', () => { if (input.files[0]) handleFile(input.files[0]); });
+
+const PNG_SIG = [0x89,0x50,0x4E,0x47,0x0D,0x0A,0x1A,0x0A];
+
+const PNG_CHUNK_INFO = {
+  IHDR: ['Image header', true],
+  PLTE: ['Palette', true],
+  IDAT: ['Pixel data', true],
+  IEND: ['End marker', true],
+  tRNS: ['Transparency', true],
+  gAMA: ['Gamma', true],
+  cHRM: ['Chromaticity', true],
+  sRGB: ['Color rendering intent', true],
+  pHYs: ['Physical pixel dimensions', true],
+  bKGD: ['Background color', true],
+  caBX: ['C2PA content credentials (provenance manifest)', false],
+  eXIf: ['EXIF metadata', false],
+  tEXt: ['Text metadata', false],
+  zTXt: ['Compressed text metadata', false],
+  iTXt: ['International text metadata (often XMP)', false],
+  iCCP: ['Embedded color profile', false],
+  tIME: ['Last-modified timestamp', false],
+};
+
+function parsePNGChunks(buf) {
+  const view = new DataView(buf);
+  const chunks = [];
+  let pos = 8;
+  while (pos < buf.byteLength) {
+    const len = view.getUint32(pos);
+    const type = String.fromCharCode(view.getUint8(pos+4), view.getUint8(pos+5), view.getUint8(pos+6), view.getUint8(pos+7));
+    chunks.push({ type, start: pos, len, total: 12 + len });
+    pos += 12 + len;
+  }
+  return chunks;
+}
+
+function stripPNG(buf, chunks, keepSet) {
+  const parts = [new Uint8Array(buf, 0, 8)];
+  for (const c of chunks) {
+    if (keepSet.has(c.start)) parts.push(new Uint8Array(buf, c.start, c.total));
+  }
+  const total = parts.reduce((a,p) => a+p.length, 0);
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const p of parts) { out.set(p, off); off += p.length; }
+  return out;
+}
+
+const JPEG_SEG_INFO = {
+  0xE0: ['APP0 - JFIF header', true],
+  0xE1: ['APP1 - EXIF / XMP metadata', false],
+  0xE2: ['APP2 - ICC color profile', true],
+  0xEB: ['APP11 - JPEG XT / C2PA content credentials', false],
+  0xED: ['APP13 - Photoshop IPTC metadata', false],
+  0xFE: ['COM - comment', false],
+};
+
+function parseJPEGSegments(buf) {
+  const view = new DataView(buf);
+  const segs = [];
+  let pos = 2;
+  while (pos < buf.byteLength - 1) {
+    if (view.getUint8(pos) !== 0xFF) break;
+    const marker = view.getUint8(pos+1);
+    if (marker === 0xD8 || marker === 0xD9) { pos += 2; continue; }
+    if (marker === 0x01 || (marker >= 0xD0 && marker <= 0xD7)) { pos += 2; continue; }
+    if (marker === 0xDA) { segs.push({ marker, start: pos, isScan: true }); break; }
+    const len = view.getUint16(pos+2);
+    segs.push({ marker, start: pos, total: 2 + len });
+    pos += 2 + len;
+  }
+  return segs;
+}
+
+function stripJPEG(buf, segs, keepSet) {
+  const parts = [new Uint8Array(buf, 0, 2)];
+  let scanStart = null;
+  for (const s of segs) {
+    if (s.isScan) { scanStart = s.start; break; }
+    if (keepSet.has(s.start)) parts.push(new Uint8Array(buf, s.start, s.total));
+  }
+  if (scanStart !== null) parts.push(new Uint8Array(buf, scanStart, buf.byteLength - scanStart));
+  const total = parts.reduce((a,p) => a+p.length, 0);
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const p of parts) { out.set(p, off); off += p.length; }
+  return out;
+}
+
+function fmtBytes(n) {
+  if (n < 1024) return n + ' B';
+  if (n < 1024*1024) return (n/1024).toFixed(1) + ' KB';
+  return (n/1024/1024).toFixed(2) + ' MB';
+}
+
+async function handleFile(file) {
+  const buf = await file.arrayBuffer();
+  const bytes = new Uint8Array(buf);
+  const isPNG = PNG_SIG.every((b,i) => bytes[i] === b);
+  const isJPEG = bytes[0] === 0xFF && bytes[1] === 0xD8;
+
+  if (!isPNG && !isJPEG) {
+    report.style.display = 'block';
+    report.innerHTML = '<p style="font-size:14px; color:var(--text-danger);">That file is not a PNG or JPEG.</p>';
+    return;
+  }
+
+  let rows = [];
+  let keepSet = new Set();
+  let flaggedCount = 0;
+  let flaggedBytes = 0;
+
+  if (isPNG) {
+    const chunks = parsePNGChunks(buf);
+    for (const c of chunks) {
+      const info = PNG_CHUNK_INFO[c.type] || [c.type + ' (unrecognized chunk)', false];
+      const safe = info[1];
+      if (safe) keepSet.add(c.start);
+      else { flaggedCount++; flaggedBytes += c.total; }
+      rows.push({ label: c.type, desc: info[0], size: c.total, safe });
+    }
+  } else {
+    const segs = parseJPEGSegments(buf);
+    for (const s of segs) {
+      if (s.isScan) continue;
+      const info = JPEG_SEG_INFO[s.marker] || [('APP/marker 0x'+s.marker.toString(16)), false];
+      const safe = info[1];
+      if (safe) keepSet.add(s.start);
+      else { flaggedCount++; flaggedBytes += s.total; }
+      rows.push({ label: '0x'+s.marker.toString(16).toUpperCase(), desc: info[0], size: s.total, safe });
+    }
+  }
+
+  renderReport(file, buf, isPNG, rows, keepSet, flaggedCount, flaggedBytes);
+}
+
+function renderReport(file, buf, isPNG, rows, keepSet, flaggedCount, flaggedBytes) {
+  report.style.display = 'block';
+
+  const rowsHtml = rows.map(r => {
+    const dotClass = r.safe ? 'safe' : 'flagged';
+    const color = r.safe ? 'var(--text-secondary)' : 'var(--text-danger)';
+    return `<div class="row">
+      <span class="dot ${dotClass}"></span>
+      <div style="flex:1; min-width:0;">
+        <div class="label">${r.label}</div>
+        <div class="desc" style="color:${color};">${r.desc}</div>
+      </div>
+      <span class="size">${fmtBytes(r.size)}</span>
+    </div>`;
+  }).join('');
+
+  const summary = flaggedCount === 0
+    ? `<p style="font-size:14px; color:var(--text-secondary); margin:0 0 1rem;">No provenance or identifying metadata found. This file is already clean.</p>`
+    : `<p style="font-size:14px; color:var(--text-secondary); margin:0 0 1rem;">Found <strong style="color:var(--text-danger);">${flaggedCount}</strong> metadata block${flaggedCount>1?'s':''} (${fmtBytes(flaggedBytes)}) that ${flaggedCount>1?'are':'is'} not part of the image itself. Pixel data is untouched either way.</p>`;
+
+  report.innerHTML = `
+    <div style="display:flex; align-items:baseline; justify-content:space-between; margin-bottom:.5rem;">
+      <span style="font-size:13px; font-family:var(--font-mono); color:var(--text-secondary);">${file.name}</span>
+      <span style="font-size:12px; color:var(--text-muted);">${fmtBytes(buf.byteLength)}</span>
+    </div>
+    ${summary}
+    <div style="margin-bottom:1.25rem;">${rowsHtml || '<p style="font-size:13px; color:var(--text-muted);">No segments found.</p>'}</div>
+    <div style="display:flex; gap:10px;">
+      <button id="clean-btn" ${flaggedCount===0?'disabled':''}>Remove flagged metadata and download</button>
+      <button id="another-btn">Try another file</button>
+    </div>
+    <div id="done-msg" style="display:none; margin-top:1rem; font-size:13px; color:var(--text-secondary);"></div>
+  `;
+
+  document.getElementById('another-btn').addEventListener('click', () => {
+    report.style.display = 'none';
+    input.value = '';
+  });
+
+  const cleanBtn = document.getElementById('clean-btn');
+  if (flaggedCount > 0) {
+    cleanBtn.addEventListener('click', () => {
+      let out, mime, ext;
+      if (isPNG) {
+        const chunks = parsePNGChunks(buf);
+        out = stripPNG(buf, chunks, keepSet);
+        mime = 'image/png'; ext = 'png';
+      } else {
+        const segs = parseJPEGSegments(buf);
+        out = stripJPEG(buf, segs, keepSet);
+        mime = 'image/jpeg'; ext = 'jpg';
+      }
+      const blob = new Blob([out], { type: mime });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      const base = file.name.replace(/\.[^.]+$/, '');
+      a.href = url;
+      a.download = base + '-cleaned.' + ext;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      const savedBytes = buf.byteLength - out.byteLength;
+      const msg = document.getElementById('done-msg');
+      msg.style.display = 'block';
+      msg.textContent = 'Downloaded ' + base + '-cleaned.' + ext + ' — ' + fmtBytes(savedBytes) + ' of metadata removed, pixel data unchanged.';
+    });
+  }
+}
+</script>
+</body>
+</html>
